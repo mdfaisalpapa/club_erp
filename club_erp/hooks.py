@@ -266,6 +266,7 @@ fixtures = [
 ]
 doc_events = {
     "Subscription": {
+        "before_save": "club_erp.club_erp.doctype.club_member.club_member.sync_subscription_custom_fields",
         "after_insert": "club_erp.club_erp.doctype.club_member.club_member.update_member_on_subscription_save",
         "on_update": "club_erp.club_erp.doctype.club_member.club_member.update_member_on_subscription_save"
     }
