@@ -769,3 +769,20 @@ def update_member_on_subscription_save(doc, method):
         "status": new_status,
         "current_subscription": display_text
     }, update_modified=False)
+
+
+def sync_subscription_custom_fields(doc, method=None):
+    """
+    Keep Subscription.custom_subscription_plan and custom_member_name in sync
+    with the plans child table and Customer on every save, including scripted,
+    API, or Data Import inserts that bypass the UI Client Script.
+    """
+    if doc.plans:
+        first_plan = next((p.plan for p in doc.plans if p.plan), None)
+        if first_plan and doc.custom_subscription_plan != first_plan:
+            doc.custom_subscription_plan = first_plan
+
+    if doc.party_type == "Customer" and doc.party and not doc.custom_member_name:
+        customer_name = frappe.db.get_value("Customer", doc.party, "customer_name")
+        if customer_name:
+            doc.custom_member_name = customer_name
