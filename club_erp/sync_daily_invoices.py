@@ -88,7 +88,7 @@ def sync_daily_invoices(days_back=3):
     to_date = today.strftime("%Y-%m-%d")
     return sync_invoices_between(from_date, to_date)
 
-def sync_invoices_between(from_date, to_date):
+def sync_invoices_between(from_date, to_date, exclude_subscriptions=False):
     print(f"=== Starting Odoo -> ERPNext Daily Invoice Sync ({from_date} to {to_date}) ===")
     uid, models = get_odoo_connection()
 
@@ -98,6 +98,8 @@ def sync_invoices_between(from_date, to_date):
         ("invoice_date", ">=", from_date),
         ("invoice_date", "<=", to_date)
     ]
+    if exclude_subscriptions:
+        domain.append(("invoice_origin", "!=", "SUBSCRIPTION"))
     odoo_invoices = models.execute_kw(
         ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
         "account.move", "search_read",
@@ -154,6 +156,7 @@ def sync_invoices_between(from_date, to_date):
     errors = []
 
     for inv in missing_invs:
+        frappe.db.savepoint("sync_inv")
         try:
             inv_id = str(inv["id"])
             inv_name = inv["name"]
@@ -283,7 +286,7 @@ def sync_invoices_between(from_date, to_date):
             print(f"  [OK] Migrated Odoo {inv_id} ({inv_name}) -> ERPNext {doc.name} to Customer [{customer}] (Grand Total: {doc.grand_total})")
 
         except Exception as e:
-            frappe.db.rollback()
+            frappe.db.rollback(save_point="sync_inv")
             err_msg = f"Failed to sync Odoo {inv['id']} ({inv['name']}): {str(e)}"
             print(f"  [ERROR] {err_msg}")
             errors.append(err_msg)
