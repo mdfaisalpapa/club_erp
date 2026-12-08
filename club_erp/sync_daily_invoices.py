@@ -33,7 +33,80 @@ def get_odoo_connection():
     models = xmlrpc.client.ServerProxy(f"{ODOO_CONFIG['url']}/xmlrpc/2/object")
     return uid, models
 
-def resolve_odoo_customer(partner_id, partner_name, partner_ref=None, odoo_move_name=None):
+def _infer_group_and_plan(member_ref):
+    """Infer ERPNext Customer Group and Club Membership Plan from Odoo member ref prefix."""
+    prefix = member_ref[:1]
+    mapping = {
+        "1": ("Railway Life Member", "Railway Life Membership"),
+        "2": ("Railway Life Member", "Railway Life Membership"),
+        "3": ("Railway Life Member", "Railway Life Membership"),
+        "4": ("Other Government Officer", "Other Government Officer Membership - 3 Years"),
+        "5": ("Railway Ward Member", "Railway Wards Membership - 3 Years"),
+        "6": ("Games Member", "Games Membership"),
+        "7": ("Private Member", "Long Term Private Membership - 5 Years"),
+        "9": ("Institutional Member", "Institutional Membership - 1 Nominee"),
+    }
+    return mapping.get(prefix, ("Non Member", None))
+
+
+def create_customer_and_member_from_odoo(partner_data):
+    """
+    Create a new Customer (and linked Club Member if applicable) in ERPNext
+    for an Odoo res.partner that has a valid member ref.
+    """
+    clean_ref = str(partner_data.get("ref") or "").strip()
+    partner_name = (partner_data.get("name") or "").strip()
+    if not clean_ref or clean_ref == "False" or not partner_name:
+        return None
+
+    customer_group, membership_plan = _infer_group_and_plan(clean_ref)
+    email = partner_data.get("email") or None
+    mobile = partner_data.get("mobile") or partner_data.get("phone") or None
+    if email is False:
+        email = None
+    if mobile is False:
+        mobile = None
+
+    if not frappe.db.exists("Customer", clean_ref):
+        cust = frappe.get_doc({
+            "doctype": "Customer",
+            "name": clean_ref,
+            "customer_name": partner_name,
+            "customer_group": customer_group,
+            "customer_type": "Individual",
+            "territory": "All Territories",
+            "email_id": email,
+            "mobile_no": mobile,
+            "custom_odoo_id": partner_data.get("id"),
+            "custom_odoo_ref": clean_ref,
+        })
+        cust.flags.name_set = True
+        cust.insert(ignore_permissions=True)
+        if cust.name != clean_ref:
+            frappe.rename_doc("Customer", cust.name, clean_ref, force=True)
+        print(f"  [NEW] Created Customer [{clean_ref}] ({partner_name}, {customer_group})")
+
+    if membership_plan and not frappe.db.exists("Club Member", {"customer": clean_ref}) and not frappe.db.exists("Club Member", clean_ref):
+        cm = frappe.get_doc({
+            "doctype": "Club Member",
+            "name": clean_ref,
+            "customer": clean_ref,
+            "member_name": partner_name,
+            "customer_group": customer_group,
+            "membership_plan": membership_plan,
+            "status": "Inactive",
+        })
+        cm.flags.name_set = True
+        cm.flags.is_migration = True
+        cm.insert(ignore_permissions=True)
+        if cm.name != clean_ref:
+            frappe.rename_doc("Club Member", cm.name, clean_ref, force=True)
+        print(f"  [NEW] Created Club Member [{clean_ref}] ({partner_name}, {membership_plan})")
+
+    return clean_ref
+
+
+def resolve_odoo_customer(partner_id, partner_name, partner_ref=None, odoo_move_name=None, partner_data=None):
     """
     Strict customer resolver:
     1. Match by partner_ref (Member ID in Odoo)
@@ -72,6 +145,12 @@ def resolve_odoo_customer(partner_id, partner_name, partner_ref=None, odoo_move_
     if not partner_name or "walk-in" in str(partner_name).lower():
         if frappe.db.exists("Customer", "Walk-in Customer"):
             return "Walk-in Customer"
+
+    # Auto-create Customer + Club Member when a valid Odoo member ref is present
+    if partner_data and partner_ref and str(partner_ref).strip() not in ("", "False", "None"):
+        created = create_customer_and_member_from_odoo(partner_data)
+        if created:
+            return created
 
     # Strictly raise error: DO NOT guess, DO NOT assign to random member, DO NOT silently create
     inv_info = f" [Odoo Move: {odoo_move_name}]" if odoo_move_name else ""
@@ -131,7 +210,7 @@ def sync_invoices_between(from_date, to_date, exclude_subscriptions=False):
             ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
             "res.partner", "read",
             [p_ids],
-            {"fields": ["id", "name", "ref"]}
+            {"fields": ["id", "name", "ref", "email", "mobile", "phone"]}
         )
         p_map = {p["id"]: p for p in partners_data}
 
@@ -164,9 +243,10 @@ def sync_invoices_between(from_date, to_date, exclude_subscriptions=False):
             is_bar = "BAR" in inv_name
             partner_id = inv["partner_id"][0] if inv["partner_id"] else 0
             partner_name = inv["partner_id"][1] if inv["partner_id"] else "Walk-in Customer"
-            partner_ref = p_map.get(partner_id, {}).get("ref")
+            partner_data = p_map.get(partner_id, {})
+            partner_ref = partner_data.get("ref")
 
-            customer = resolve_odoo_customer(partner_id, partner_name, partner_ref, odoo_move_name=inv_name)
+            customer = resolve_odoo_customer(partner_id, partner_name, partner_ref, odoo_move_name=inv_name, partner_data=partner_data)
 
             series = "I/26-27/.#####"
 
