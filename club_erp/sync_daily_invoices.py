@@ -334,11 +334,174 @@ def sync_subscriptions_from_odoo():
     return {"created": created, "cancelled": cancelled, "errors": errors}
 
 
+def _map_odoo_expense_account(odoo_acct_name):
+    """Map Odoo expense/bank/cash/payroll account names to ERPNext leaf Account names."""
+    a = (odoo_acct_name or "").upper()
+    mapping = [
+        ("210000", "Electricity Charges - ROC"),
+        ("ELECTRICITY", "Electricity Charges - ROC"),
+        ("210010", "Gym Trainer Expense - ROC"),
+        ("210020", "Canteen Contractor Payout - ROC"),
+        ("210040", "Staff Welfare - ROC"),
+        ("210080", "Maintenance Expenses - ROC"),
+        ("210090", "Swimming Pool Maintenance - ROC"),
+        ("210100", "Salary - ROC"),
+        ("210101", "Staff Allowances - ROC"),
+        ("210102", "Staff Allowances - ROC"),
+        ("210110", "Employer PF Contribution - ROC"),
+        ("210200", "Legal and Professional Fees - ROC"),
+        ("210240", "Professional / Coaching Fees - ROC"),
+        ("210250", "Maintenance Expenses - ROC"),
+        ("210260", "Professional / Coaching Fees - ROC"),
+        ("210330", "Housie Expenses - ROC"),
+        ("210340", "Celebration Expenses - ROC"),
+        ("21341",  "Celebration Expenses - ROC"),
+        ("210500", "Meeting Expenses - ROC"),
+        ("211810", "Security Expenses - ROC"),
+        ("211820", "Print and Stationery - ROC"),
+        ("212210", "Sports Consumables - ROC"),
+        ("211400", "Staff Welfare - ROC"),
+        ("100101", "Cash - ROC"),
+        ("100203", "Federal Bank - ROC"),
+        ("100207", "Federal Bank - ROC"),
+        ("100204", "Indian Bank - ROC"),
+        ("112410", "Indian Bank - ROC"),
+        ("112380", "EPF Payable - ROC"),
+        ("112390", "ESIC Payable - ROC"),
+    ]
+    for key, target in mapping:
+        if key in a:
+            return target
+    return "Administrative Expenses - ROC"
+
+
+def sync_expenses_between(from_date, to_date):
+    """
+    Synchronize posted Odoo expense Journal Entries (move_type='entry' touching
+    expense accounts) into ERPNext Journal Entries, idempotently.
+    """
+    print(f"=== Starting Odoo -> ERPNext Expense Sync ({from_date} to {to_date}) ===")
+    uid, models = get_odoo_connection()
+
+    exp_accts = models.execute_kw(
+        ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+        "account.account", "search_read",
+        [[("internal_group", "=", "expense")]],
+        {"fields": ["id", "name"]},
+    )
+    exp_ids = [a["id"] for a in exp_accts]
+    if not exp_ids:
+        return {"total_odoo": 0, "synced": 0, "errors": []}
+
+    exp_lines = models.execute_kw(
+        ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+        "account.move.line", "search_read",
+        [[("parent_state", "=", "posted"), ("date", ">=", from_date), ("date", "<=", to_date), ("account_id", "in", exp_ids)]],
+        {"fields": ["move_id"]},
+    )
+    move_ids = sorted({l["move_id"][0] for l in exp_lines if l.get("move_id")})
+    if not move_ids:
+        print("No Odoo expense moves found in period.")
+        return {"total_odoo": 0, "synced": 0, "errors": []}
+
+    moves = models.execute_kw(
+        ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+        "account.move", "read",
+        [move_ids],
+        {"fields": ["id", "name", "date", "move_type", "ref", "line_ids"]},
+    )
+    entry_moves = [m for m in moves if m.get("move_type") == "entry"]
+    print(f"Total Odoo expense entry moves in period: {len(entry_moves)}")
+
+    all_line_ids = [lid for m in entry_moves for lid in (m.get("line_ids") or [])]
+    lines_by_move = {}
+    if all_line_ids:
+        all_lines = models.execute_kw(
+            ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+            "account.move.line", "read",
+            [all_line_ids],
+            {"fields": ["id", "move_id", "account_id", "debit", "credit", "name"]},
+        )
+        for l in all_lines:
+            lines_by_move.setdefault(l["move_id"][0], []).append(l)
+
+    existing_remarks = "\n".join(
+        frappe.db.sql_list("SELECT IFNULL(user_remark, '') FROM `tabJournal Entry` WHERE docstatus IN (0, 1)")
+    )
+
+    synced = 0
+    errors = []
+
+    for m in entry_moves:
+        mid = str(m["id"])
+        mname = m["name"] or ""
+        short_name = mname.split(" ")[0]
+        if f"Odoo Expense Move {mid}:" in existing_remarks or (short_name and short_name in existing_remarks):
+            continue
+
+        frappe.db.savepoint("sync_exp")
+        try:
+            mlines = lines_by_move.get(m["id"], [])
+            jv_accounts = []
+            descs = []
+            for l in mlines:
+                debit = float(l.get("debit") or 0.0)
+                credit = float(l.get("credit") or 0.0)
+                if abs(debit - credit) < 0.005:
+                    continue
+                acct_name = l["account_id"][1] if l.get("account_id") else ""
+                erp_acct = _map_odoo_expense_account(acct_name)
+                jv_accounts.append({
+                    "account": erp_acct,
+                    "debit_in_account_currency": round(debit, 2),
+                    "credit_in_account_currency": round(credit, 2),
+                    "cost_center": COST_CENTER,
+                })
+                if l.get("name") and l["name"] not in descs:
+                    descs.append(l["name"])
+
+            if not jv_accounts:
+                continue
+
+            remark_tail = " | ".join(descs)[:300]
+            jv = frappe.get_doc({
+                "doctype": "Journal Entry",
+                "voucher_type": "Journal Entry",
+                "company": COMPANY,
+                "posting_date": m["date"],
+                "cheque_no": f"OD-{mname}"[:140] if ("BNK" in mname or "CSH" in mname) else None,
+                "cheque_date": m["date"] if ("BNK" in mname or "CSH" in mname) else None,
+                "user_remark": f"Odoo Expense Move {mid}: {mname} - {remark_tail}",
+                "accounts": jv_accounts,
+            })
+            jv.insert(ignore_permissions=True)
+            jv.submit()
+            synced += 1
+            print(f"  [EXP-OK] Odoo {mid} ({mname}) -> {jv.name} on {m['date']} (Dr/Cr: {jv.total_debit})")
+        except Exception as e:
+            frappe.db.rollback(save_point="sync_exp")
+            err = f"Failed to sync Odoo expense {mid} ({mname}): {e}"
+            print(f"  [EXP-ERROR] {err}")
+            errors.append(err)
+
+    frappe.db.commit()
+    print(f"=== Expense Sync Completed: {synced} new JVs synchronized ===")
+    return {"total_odoo": len(entry_moves), "synced": synced, "errors": errors}
+
+
+def sync_daily_expenses(days_back=3):
+    today = datetime.date.today()
+    from_date = (today - datetime.timedelta(days=days_back)).strftime("%Y-%m-%d")
+    to_date = today.strftime("%Y-%m-%d")
+    return sync_expenses_between(from_date, to_date)
+
+
 def sync_daily_invoices(days_back=3):
     today = datetime.date.today()
     from_date = (today - datetime.timedelta(days=days_back)).strftime("%Y-%m-%d")
     to_date = today.strftime("%Y-%m-%d")
     res = sync_invoices_between(from_date, to_date)
+    res["expenses"] = sync_expenses_between(from_date, to_date)
     sub_res = sync_subscriptions_from_odoo()
     res["subscriptions"] = sub_res
     return res
