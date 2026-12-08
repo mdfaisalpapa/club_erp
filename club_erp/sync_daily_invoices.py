@@ -167,17 +167,17 @@ def _map_venue_item(prod_name):
     if "STERLING EXPRESS" in p or "RAIL COACH" in p:
         return "VRCOA"
     if "POOLSIDE" in p or "POOL SIDE" in p:
-        return "VPOOL"
+        return "VPOOL-IC"
     if "SANGAM" in p and "ELECTRICITY" in p:
         return "SELEC"
     if "SANGAM" in p and "CLEANING" in p:
         return "SCLEAN"
     if "SANGAM" in p and "ANNEX" in p and "FIRST" in p:
-        return "VSAFF"
+        return "VSAFF-IC"
     if "SANGAM" in p and "ANNEX" in p and "GROUND" in p:
-        return "VSAGF"
+        return "VSAGF-IC"
     if "SANGAM" in p:
-        return "VSFF"
+        return "VSFF-IC"
     if "LAWN" in p:
         return "VLAWN"
     if "OPEN AIR" in p or "AUDITORIUM" in p:
@@ -192,7 +192,7 @@ def _map_venue_item(prod_name):
         return "SCHAIR"
     if "CANCEL" in p:
         return "SCANCEL"
-    return "VSFF"
+    return "VSFF-IC"
 
 
 def _map_odoo_sub_plan(product_names, customer_group):
