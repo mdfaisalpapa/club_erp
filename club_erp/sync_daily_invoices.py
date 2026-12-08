@@ -161,11 +161,187 @@ def resolve_odoo_customer(partner_id, partner_name, partner_ref=None, odoo_move_
     logger.error(err)
     raise frappe.ValidationError(err)
 
+def _map_venue_item(prod_name):
+    """Map Odoo Facility Booking product names to ERPNext Hall & Venue Item codes."""
+    p = (prod_name or "").upper()
+    if "STERLING EXPRESS" in p or "RAIL COACH" in p:
+        return "VRCOA"
+    if "POOLSIDE" in p or "POOL SIDE" in p:
+        return "VPOOL"
+    if "SANGAM" in p and "ELECTRICITY" in p:
+        return "SELEC"
+    if "SANGAM" in p and "CLEANING" in p:
+        return "SCLEAN"
+    if "SANGAM" in p and "ANNEX" in p and "FIRST" in p:
+        return "VSAFF"
+    if "SANGAM" in p and "ANNEX" in p and "GROUND" in p:
+        return "VSAGF"
+    if "SANGAM" in p:
+        return "VSFF"
+    if "LAWN" in p:
+        return "VLAWN"
+    if "OPEN AIR" in p or "AUDITORIUM" in p:
+        return "VOAA"
+    if "ROSTREVOR" in p or "AC HALL" in p:
+        return "VRCAH"
+    if "SKYLINE" in p:
+        return "VSKL"
+    if "RAIL FUSION" in p:
+        return "VRF2"
+    if "CHAIR" in p:
+        return "SCHAIR"
+    if "CANCEL" in p:
+        return "SCANCEL"
+    return "VSFF"
+
+
+def _map_odoo_sub_plan(product_names, customer_group):
+    """Map Odoo subscription product line names + Customer Group to ERPNext Subscription Plan."""
+    joined = " ".join(product_names or []).upper()
+    if "FROZEN" in joined:
+        return "Frozen - Private Member"
+    if "CONSOLIDATED" in joined or "COMP GAMES" in joined or "CGF" in joined:
+        if customer_group == "Private Member":
+            return "CGF - Non Railway Member"
+        if customer_group == "Railway Non Life Member":
+            return "CGF - Railway Non Life Member"
+        return "CGF - Railway Life Member"
+    if "MONTHLY MAINTENANCE" in joined or "MMC" in joined:
+        if customer_group == "Railway Non Life Member":
+            return "MMC - Railway Non Life Member"
+        return "MMC - Railway Life Member"
+    if customer_group == "Private Member":
+        return "CGF - Non Railway Member"
+    return "MMC - Railway Life Member"
+
+
+def sync_subscriptions_from_odoo():
+    """
+    Sync new In Progress subscriptions and Closed (paused/cancelled) subscriptions
+    from Odoo subscription.package into ERPNext Subscription.
+    """
+    print("=== Starting Odoo -> ERPNext Subscription Sync ===")
+    uid, models = get_odoo_connection()
+
+    odoo_subs = models.execute_kw(
+        ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+        "subscription.package", "search_read",
+        [[("stage_id", "in", [2, 3])]],
+        {"fields": ["id", "name", "partner_id", "stage_id", "start_date", "product_line_ids"]}
+    )
+    p_ids = list({s["partner_id"][0] for s in odoo_subs if s.get("partner_id")})
+    p_map = {}
+    if p_ids:
+        pdata = models.execute_kw(
+            ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+            "res.partner", "read",
+            [p_ids],
+            {"fields": ["id", "name", "ref", "email", "mobile", "phone"]}
+        )
+        p_map = {p["id"]: p for p in pdata}
+
+    line_ids = [lid for s in odoo_subs for lid in (s.get("product_line_ids") or [])]
+    l_map = {}
+    if line_ids:
+        ldata = models.execute_kw(
+            ODOO_CONFIG["db"], uid, ODOO_CONFIG["password"],
+            "subscription.package.product.line", "read",
+            [line_ids],
+            {"fields": ["id", "product_id"]}
+        )
+        l_map = {l["id"]: l for l in ldata}
+
+    in_prog_by_ref = {}
+    closed_refs = set()
+    for s in odoo_subs:
+        pid = s["partner_id"][0] if s.get("partner_id") else None
+        pdata = p_map.get(pid, {})
+        ref = str(pdata.get("ref") or "").strip()
+        if not ref or ref == "False":
+            continue
+        stage_id = s["stage_id"][0] if s.get("stage_id") else None
+        if stage_id == 2:
+            in_prog_by_ref.setdefault(ref, []).append((s, pdata))
+        elif stage_id == 3:
+            closed_refs.add(ref)
+
+    closed_only_refs = closed_refs - set(in_prog_by_ref.keys())
+    live_statuses = ["Active", "Unpaid", "Past Due Date", "Grace Period"]
+
+    created = 0
+    cancelled = 0
+    errors = []
+
+    # 1. Create missing live subscriptions for Odoo In Progress members
+    for ref, items in in_prog_by_ref.items():
+        if frappe.db.exists("Subscription", {"party_type": "Customer", "party": ref, "status": ["in", live_statuses]}):
+            continue
+        s, pdata = items[0]
+        frappe.db.savepoint("sync_sub_add")
+        try:
+            customer = resolve_odoo_customer(
+                pdata["id"], pdata.get("name"), ref,
+                odoo_move_name=s["name"], partner_data=pdata
+            )
+            cust_group = frappe.db.get_value("Customer", customer, "customer_group")
+            prod_names = [
+                l_map[lid]["product_id"][1]
+                for lid in (s.get("product_line_ids") or [])
+                if lid in l_map and l_map[lid].get("product_id")
+            ]
+            plan = _map_odoo_sub_plan(prod_names, cust_group)
+            start_dt = datetime.date.today().replace(day=1).strftime("%Y-%m-%d")
+
+            sub = frappe.get_doc({
+                "doctype": "Subscription",
+                "party_type": "Customer",
+                "party": customer,
+                "company": COMPANY,
+                "cost_center": COST_CENTER,
+                "start_date": start_dt,
+                "generate_invoice_at": "End of the current subscription period",
+                "days_until_due": 5,
+                "submit_invoice": 1,
+                "plans": [{"plan": plan, "qty": 1}],
+            })
+            sub.insert(ignore_permissions=True)
+            created += 1
+            print(f"  [SUB-ADD] {sub.name} for {customer} ({plan})")
+        except Exception as e:
+            frappe.db.rollback(save_point="sync_sub_add")
+            errors.append(f"Sub add {ref}: {e}")
+
+    # 2. Cancel/pause ERPNext live subscriptions whose Odoo subscription is Closed
+    for ref in closed_only_refs:
+        live_names = frappe.get_all(
+            "Subscription",
+            filters={"party_type": "Customer", "party": ref, "status": ["in", live_statuses]},
+            pluck="name",
+        )
+        for sname in live_names:
+            frappe.db.savepoint("sync_sub_cancel")
+            try:
+                sub = frappe.get_doc("Subscription", sname)
+                sub.cancel_subscription()
+                cancelled += 1
+                print(f"  [SUB-CLOSED] Cancelled {sname} for {ref} (Closed in Odoo)")
+            except Exception as e:
+                frappe.db.rollback(save_point="sync_sub_cancel")
+                errors.append(f"Sub cancel {sname} ({ref}): {e}")
+
+    frappe.db.commit()
+    print(f"=== Subscription Sync Completed: {created} added, {cancelled} closed ===")
+    return {"created": created, "cancelled": cancelled, "errors": errors}
+
+
 def sync_daily_invoices(days_back=3):
     today = datetime.date.today()
     from_date = (today - datetime.timedelta(days=days_back)).strftime("%Y-%m-%d")
     to_date = today.strftime("%Y-%m-%d")
-    return sync_invoices_between(from_date, to_date)
+    res = sync_invoices_between(from_date, to_date)
+    sub_res = sync_subscriptions_from_odoo()
+    res["subscriptions"] = sub_res
+    return res
 
 def sync_invoices_between(from_date, to_date, exclude_subscriptions=False):
     print(f"=== Starting Odoo -> ERPNext Daily Invoice Sync ({from_date} to {to_date}) ===")
@@ -324,7 +500,7 @@ def sync_invoices_between(from_date, to_date, exclude_subscriptions=False):
                         item_code = "FCDOSA1"
                         income_acc = "Restaurant Sales - Food - ROC"
                     elif "FACILITY" in acc_name or "BOOKING" in acc_name or "200211" in acc_name:
-                        item_code = "BOOKING"
+                        item_code = _map_venue_item(prod_name)
                         income_acc = "Hall & Venue Rentals - ROC"
                     elif "DEEPAVALI" in prod_name or "CELEBRATION" in prod_name:
                         item_code = "SUBS-MMC-CORE"
